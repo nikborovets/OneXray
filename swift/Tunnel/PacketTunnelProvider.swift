@@ -55,6 +55,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     #if os(iOS)
     // Read and written on stateQueue. Only an admitted request can fail on stop.
     private var widgetTunnelAttempt: AppleWidgetControlAttempt?
+    // Read and written on stateQueue. Bound to the start that created it.
+    private var pathMonitor: (generation: UInt64, monitor: PathChangeMonitor)?
     #endif
 
     override func startTunnel(
@@ -150,7 +152,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         try await setTunnelNetworkSettings(settings)
         try lifecycle.check(generation)
         if let coreInvokeText = request.coreInvokeText {
+            #if os(iOS)
+            try await startXrayWithPathMonitor(coreInvokeText, generation: generation)
+            #else
             try await startXray(coreInvokeText, generation: generation)
+            #endif
         }
         YGLog("startTunnel finished")
     }
@@ -364,6 +370,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 continuation.resume(returning: token)
             }
             Self.stateQueue.async {
+                #if os(iOS)
+                if let current = self.pathMonitor, !self.lifecycle.isCurrent(current.generation) {
+                    current.monitor.cancel()
+                    self.pathMonitor = nil
+                }
+                #endif
                 if self.lifecycle.isCurrent(token) { self.pendingStartSignal = false }
                 if let pending = self.startContinuation, !self.lifecycle.isCurrent(pending.generation) {
                     self.startContinuation = nil
@@ -465,7 +477,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     // MARK: - Xray lifecycle
 
-    private func startXray(_ requestJson: String, generation: UInt64) async throws {
+    /// Returns the request that started Core, with the tunnel FD installed.
+    @discardableResult
+    private func startXray(_ requestJson: String, generation: UInt64) async throws -> String {
         try lifecycle.check(generation)
         guard let fd = self.tunnelFileDescriptor else {
             YGLog("PacketTunnelProvider TunnelError.noSocketFd")
@@ -501,7 +515,65 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 else { continuation.resume(returning: ()) }
             }
         }
+        return requestText
     }
+
+    #if os(iOS)
+    /// The monitor starts before Core dials, so a switch during the start is not
+    /// taken as the baseline. Restarts are armed once Core runs.
+    private func startXrayWithPathMonitor(_ coreInvokeText: String, generation: UInt64) async throws {
+        guard let xrayJson = try? LibXrayInvokeRequest.fromText(coreInvokeText).payload?.xrayJson,
+              PathChangePolicy.allowsRestart(xrayJson: xrayJson) else {
+            YGLog("path restart disabled for this configuration")
+            try await startXray(coreInvokeText, generation: generation)
+            return
+        }
+        let monitor = PathChangeMonitor()
+        Self.stateQueue.sync {
+            guard lifecycle.isCurrent(generation) else { return }
+            pathMonitor?.monitor.cancel()
+            pathMonitor = (generation, monitor)
+            monitor.start()
+        }
+        do {
+            let requestText = try await startXray(coreInvokeText, generation: generation)
+            monitor.arm { [weak self] in
+                self?.restartXrayAfterPathChange(requestText, generation: generation)
+            }
+        } catch {
+            // A failed start is not followed by stopTunnel.
+            Self.stateQueue.sync {
+                if pathMonitor?.monitor === monitor { pathMonitor = nil }
+            }
+            monitor.cancel()
+            throw error
+        }
+    }
+
+    /// Sockets on the previous interface get no error on iOS, so Core would keep
+    /// sending into them until its own timeouts. A restart makes Core dial again on
+    /// the current path with new transport pools and resets the tunnel's app flows.
+    /// Xray duplicates the tunnel FD, so the cached request starts Core again.
+    private func restartXrayAfterPathChange(_ requestText: String, generation: UInt64) {
+        lifecycle.start(generation: generation, operation: {
+            guard self.stopXray() else { return }
+            try self.lifecycle.check(generation)
+            var result = LibXrayInvokeResponse.fromText(self.invokeXray(requestText))
+            if !result.isSuccess {
+                YGLog("PacketTunnelProvider path restart \(result.error)")
+                Thread.sleep(forTimeInterval: 1)
+                try self.lifecycle.check(generation)
+                result = LibXrayInvokeResponse.fromText(self.invokeXray(requestText))
+            }
+            guard result.isSuccess else { throw TunnelError.startXrayFailed(result.error) }
+            YGLog("PacketTunnelProvider path restart finished")
+        }) { error in
+            guard let error, !(error is CancellationError), self.lifecycle.isCurrent(generation) else { return }
+            YGLog("PacketTunnelProvider path restart \(error)")
+            self.cancelTunnelWithError(error)
+        }
+    }
+    #endif
 
     private func invokeXray(_ requestText: String) -> String? {
         requestText.withCString { p -> String? in
@@ -553,7 +625,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return updatedRequest
     }
 
-    private func stopXray() {
+    /// Ends the extension when Core cannot stop; returns false in that case.
+    @discardableResult
+    private func stopXray() -> Bool {
         do {
             let request = try LibXrayInvokeRequest(method: .stopXray).toText()
             let res = request.withCString { p in
@@ -565,10 +639,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 let error = result.error
                 YGLog("PacketTunnelProvider stopXray \(error)")
                 killProcess()
+                return false
             }
+            return true
         } catch {
             YGLog("PacketTunnelProvider stopXray \(error.localizedDescription)")
             killProcess()
+            return false
         }
     }
 }
